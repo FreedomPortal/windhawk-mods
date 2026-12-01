@@ -2,7 +2,7 @@
 // @id              taskbar-instant-autohide
 // @name            Taskbar instant auto-hide
 // @description     Hides the auto-hidden taskbar right after the pointer leaves it, also while an app flashes, but keeps it up for thumbnails and menus
-// @version         1.0
+// @version         1.1
 // @author          Faci Labs
 // @github          https://github.com/FreedomPortal
 // @include         explorer.exe
@@ -23,8 +23,8 @@ For Windows' *Automatically hide the taskbar* (turn it on first).
    shown while a taskbar button flashes for attention. The mod lets it hide
    anyway (the button still flashes when you bring the taskbar back).
 3. **Thumbnails, jump lists and menus still keep it up.** While the pointer
-   is on a thumbnail preview, a jump list or a menu (any Explorer popup), or
-   a menu / the taskbar itself is in use, the taskbar stays.
+   is on a taskbar popup (thumbnail preview, jump list...), a taskbar menu is
+   open or the taskbar itself is active, the taskbar stays.
 4. **Keep-open range.** An optional margin around the taskbar and its popups
    (for mods that animate or resize them, like *Dock Animation*): the
    taskbar stays while the pointer is inside it. Bigger = steadier, but the
@@ -32,8 +32,7 @@ For Windows' *Automatically hide the taskbar* (turn it on first).
 
 Part 2 uses Explorer's symbols (`CTaskListWnd::PermitAutoHide`, in
 taskbar.dll on Windows 11 and explorer.exe on Windows 10); Windhawk
-downloads them the first time. If they can't be found, parts 1 and 3 still
-work.
+downloads them the first time. If they can't be found, the rest still works.
 
 Don't run it together with *Better Taskbar Autohide*: both change the same
 Explorer check.
@@ -47,11 +46,6 @@ Part 2 builds on **Better Taskbar Autohide** (`taskbar-autohide-better`) by
 [Cirn09](https://github.com/Cirn09) ([blog](https://blog.cirn09.xyz/)): the
 idea of hooking `CTaskListWnd::PermitAutoHide`, and the symbol names used
 here. Thank you!
-
-## If it stops working after a Windows update
-Turn on **Log taskbar timers** (Advanced tab, *Show log output*), hover the
-taskbar and move away, and look for the timer set when you leave and killed
-when the taskbar hides. The log also says whether the symbol hook loaded.
 */
 // ==/WindhawkModReadme==
 
@@ -65,11 +59,8 @@ when the taskbar hides. The log also says whether the symbol hook loaded.
   $description: Extra margin around the taskbar and its popups (thumbnails, jump lists) where the pointer still keeps the taskbar up. Helps with mods that move or resize them, like Dock Animation. 0 = no margin. Scales with display scaling.
 - hideWhenAppFlashes: true
   $name: Hide even while an app flashes for attention
-- keepDelayForThumbnails: true
-  $name: Keep the taskbar up while the pointer is on a thumbnail, jump list or menu
-- logTimers: false
-  $name: Log taskbar timers
-  $description: Writes every timer Explorer sets or kills on the taskbar to the mod log.
+- keepForPopups: true
+  $name: Keep the taskbar up while a thumbnail, jump list or menu is in use
 */
 // ==/WindhawkModSettings==
 
@@ -83,8 +74,7 @@ struct {
     int hideDelay;
     int keepRange;
     bool hideWhenAppFlashes;
-    bool keepDelayForThumbnails;
-    bool logTimers;
+    bool keepForPopups;
 } g_settings;
 
 static bool ClassIs(HWND hwnd, const wchar_t* name) {
@@ -93,73 +83,66 @@ static bool ClassIs(HWND hwnd, const wchar_t* name) {
            wcscmp(cls, name) == 0;
 }
 
-// 0 = not a taskbar, 1 = main taskbar, 2 = taskbar of another screen
-static int TaskbarKind(HWND hwnd) {
-    if (ClassIs(hwnd, L"Shell_TrayWnd")) {
-        return 1;
-    }
-    if (ClassIs(hwnd, L"Shell_SecondaryTrayWnd")) {
-        return 2;
-    }
-    return 0;
+static bool IsTaskbarWindow(HWND hwnd) {
+    return ClassIs(hwnd, L"Shell_TrayWnd") ||
+           ClassIs(hwnd, L"Shell_SecondaryTrayWnd");
 }
 
-static bool ThumbnailOpen() {
-    HWND thumb = FindWindowW(L"TaskListThumbnailWnd", nullptr);
-    return thumb && IsWindowVisible(thumb);
-}
+// --- Taskbar UI detection ------------------------------------------------
+// Only windows of the taskbar's own threads count, so Explorer dialogs
+// (Properties, Run, copy progress, folder windows) never keep it up.
 
-// Is a taskbar popup in use (thumbnail, menu, jump list) or the taskbar
-// itself active? Then Windows' own "keep it shown" answer stands.
-static BOOL CALLBACK FindMenuProc(HWND hwnd, LPARAM lParam) {
-    DWORD pid = 0;
-    GetWindowThreadProcessId(hwnd, &pid);
-    if (pid == GetCurrentProcessId() && IsWindowVisible(hwnd) &&
-        ClassIs(hwnd, L"#32768")) {
-        *(bool*)lParam = true;
-        return FALSE;
-    }
-    return TRUE;
-}
+struct TaskbarThreads {
+    DWORD ids[8];
+    int count;
 
-static bool IsFolderOrDesktop(HWND hwnd) {
-    return ClassIs(hwnd, L"CabinetWClass") || ClassIs(hwnd, L"Progman") ||
-           ClassIs(hwnd, L"WorkerW");
-}
-
-// Pointer over an Explorer popup (thumbnail, jump list, tray overflow...),
-// whatever its window class on this Windows build.
-static bool PointerOnExplorerPopup() {
-    POINT pt;
-    if (!GetCursorPos(&pt)) {
+    bool Has(DWORD id) const {
+        for (int i = 0; i < count; i++) {
+            if (ids[i] == id) {
+                return true;
+            }
+        }
         return false;
     }
-    HWND hwnd = WindowFromPoint(pt);
-    HWND root = hwnd ? GetAncestor(hwnd, GA_ROOT) : nullptr;
-    if (!root || TaskbarKind(root)) {
-        return false;  // over the taskbar itself: Explorer's own check
+    void Add(HWND hwnd) {
+        DWORD id = GetWindowThreadProcessId(hwnd, nullptr);
+        if (id && !Has(id) && count < (int)ARRAYSIZE(ids)) {
+            ids[count++] = id;
+        }
     }
-    DWORD pid = 0;
-    GetWindowThreadProcessId(root, &pid);
-    return pid == GetCurrentProcessId() && !IsFolderOrDesktop(root);
+};
+
+static TaskbarThreads GetTaskbarThreads() {
+    TaskbarThreads t = {};
+    t.Add(FindWindowW(L"Shell_TrayWnd", nullptr));
+    HWND hwnd = nullptr;
+    while ((hwnd = FindWindowExW(nullptr, hwnd, L"Shell_SecondaryTrayWnd",
+                                 nullptr))) {
+        t.Add(hwnd);
+    }
+    return t;
 }
 
-// Pointer within the keep-open range of the taskbar or an Explorer popup.
-struct NearScan {
+static bool OnTaskbarThread(const TaskbarThreads& t, HWND hwnd) {
+    return hwnd && t.Has(GetWindowThreadProcessId(hwnd, nullptr));
+}
+
+static bool PointerOverTaskbar(POINT pt) {
+    HWND hwnd = WindowFromPoint(pt);
+    HWND root = hwnd ? GetAncestor(hwnd, GA_ROOT) : nullptr;
+    return IsTaskbarWindow(root);
+}
+
+struct RangeScan {
     POINT pt;
     bool found;
 };
 
-static BOOL CALLBACK NearProc(HWND hwnd, LPARAM lParam) {
-    NearScan* scan = (NearScan*)lParam;
-    DWORD pid = 0;
-    GetWindowThreadProcessId(hwnd, &pid);
-    if (pid != GetCurrentProcessId() || !IsWindowVisible(hwnd) ||
-        IsFolderOrDesktop(hwnd)) {
-        return TRUE;
-    }
+static BOOL CALLBACK RangeProc(HWND hwnd, LPARAM lParam) {
+    RangeScan* scan = (RangeScan*)lParam;
     RECT rc;
-    if (!GetWindowRect(hwnd, &rc) || IsRectEmpty(&rc)) {
+    if (!IsWindowVisible(hwnd) || !GetWindowRect(hwnd, &rc) ||
+        IsRectEmpty(&rc)) {
         return TRUE;
     }
     // Skip big invisible host windows that cover much of a screen.
@@ -183,36 +166,42 @@ static BOOL CALLBACK NearProc(HWND hwnd, LPARAM lParam) {
     return TRUE;
 }
 
-static bool PointerInKeepRange() {
-    if (g_settings.keepRange <= 0) {
+// Should the taskbar stay up even though the pointer isn't on it?
+// Cheapest checks first; the window scan only runs with a keep-open range.
+static bool TaskbarUiInUse(POINT pt) {
+    TaskbarThreads t = GetTaskbarThreads();
+    if (!t.count) {
         return false;
     }
-    NearScan scan = {};
-    if (!GetCursorPos(&scan.pt)) {
-        return false;
-    }
-    EnumWindows(NearProc, (LPARAM)&scan);
-    return scan.found;
-}
 
-static bool TaskbarUiInUse() {
-    if (ThumbnailOpen() || PointerOnExplorerPopup() || PointerInKeepRange()) {
+    // The taskbar or one of its popups is active (jump list, overflow...).
+    if (OnTaskbarThread(t, GetForegroundWindow())) {
         return true;
     }
-    bool menu = false;
-    EnumWindows(FindMenuProc, (LPARAM)&menu);
-    if (menu) {
+
+    // Pointer on a taskbar popup (thumbnail, jump list...).
+    HWND under = WindowFromPoint(pt);
+    if (OnTaskbarThread(t, under ? GetAncestor(under, GA_ROOT) : nullptr)) {
         return true;
     }
-    // Foreground window inside Explorer that isn't a folder window or the
-    // desktop: the taskbar, a jump list, the tray overflow...
-    HWND fg = GetForegroundWindow();
-    DWORD pid = 0;
-    if (fg) {
-        GetWindowThreadProcessId(fg, &pid);
+
+    // A taskbar menu is open.
+    HWND menu = nullptr;
+    while ((menu = FindWindowExW(nullptr, menu, L"#32768", nullptr))) {
+        if (IsWindowVisible(menu) && OnTaskbarThread(t, menu)) {
+            return true;
+        }
     }
-    if (pid == GetCurrentProcessId() && !IsFolderOrDesktop(fg)) {
-        return true;
+
+    // Keep-open range around the taskbar threads' windows.
+    if (g_settings.keepRange > 0) {
+        RangeScan scan = {pt, false};
+        for (int i = 0; i < t.count && !scan.found; i++) {
+            EnumThreadWindows(t.ids[i], RangeProc, (LPARAM)&scan);
+        }
+        if (scan.found) {
+            return true;
+        }
     }
     return false;
 }
@@ -226,49 +215,31 @@ UINT_PTR WINAPI SetTimer_Hook(HWND hWnd,
                               UINT_PTR nIDEvent,
                               UINT uElapse,
                               TIMERPROC lpTimerFunc) {
-    int kind = TaskbarKind(hWnd);
-    if (kind) {
-        UINT elapse = uElapse;
-        if (nIDEvent == kHideTimerId) {
-            UINT wanted = g_settings.hideDelay < USER_TIMER_MINIMUM
-                              ? USER_TIMER_MINIMUM
-                              : (UINT)g_settings.hideDelay;
-            if (wanted < elapse) {
-                elapse = wanted;
-            }
+    if (nIDEvent == kHideTimerId && IsTaskbarWindow(hWnd)) {
+        UINT wanted = g_settings.hideDelay < USER_TIMER_MINIMUM
+                          ? USER_TIMER_MINIMUM
+                          : (UINT)g_settings.hideDelay;
+        if (wanted < uElapse) {
+            uElapse = wanted;
         }
-        if (g_settings.logTimers) {
-            Wh_Log(L"SetTimer %s hwnd=%p id=%Iu interval=%u -> %u",
-                   kind == 1 ? L"main" : L"other", hWnd, nIDEvent, uElapse,
-                   elapse);
-        }
-        uElapse = elapse;
     }
     return SetTimer_Original(hWnd, nIDEvent, uElapse, lpTimerFunc);
 }
 
-using KillTimer_t = decltype(&KillTimer);
-KillTimer_t KillTimer_Original;
-
-BOOL WINAPI KillTimer_Hook(HWND hWnd, UINT_PTR uIDEvent) {
-    int kind = g_settings.logTimers ? TaskbarKind(hWnd) : 0;
-    if (kind) {
-        Wh_Log(L"KillTimer %s hwnd=%p id=%Iu", kind == 1 ? L"main" : L"other",
-               hWnd, uIDEvent);
-    }
-    return KillTimer_Original(hWnd, uIDEvent);
-}
-
-// Each tick of the hide timer: skip it while a popup is in use, so the
+// Each tick of the hide timer: skip it while taskbar UI is in use, so the
 // short interval never hides the taskbar under a thumbnail or jump list.
 using DispatchMessageW_t = decltype(&DispatchMessageW);
 DispatchMessageW_t DispatchMessageW_Original;
 
 LRESULT WINAPI DispatchMessageW_Hook(const MSG* msg) {
     if (msg && msg->message == WM_TIMER && msg->wParam == kHideTimerId &&
-        g_settings.keepDelayForThumbnails && TaskbarKind(msg->hwnd) &&
-        TaskbarUiInUse()) {
-        return 0;
+        g_settings.keepForPopups && IsTaskbarWindow(msg->hwnd)) {
+        POINT pt;
+        // On the taskbar itself, Explorer's own check keeps it up.
+        if (GetCursorPos(&pt) && !PointerOverTaskbar(pt) &&
+            TaskbarUiInUse(pt)) {
+            return 0;
+        }
     }
     return DispatchMessageW_Original(msg);
 }
@@ -277,12 +248,18 @@ LRESULT WINAPI DispatchMessageW_Hook(const MSG* msg) {
 // Approach and symbol names from "Better Taskbar Autohide"
 // (taskbar-autohide-better) by Cirn09, https://github.com/Cirn09
 
-using PermitAutoHide_t = BOOL(__thiscall*)(void* pThis);
+// x86 symbol is __stdcall (this on the stack); x64 has one convention.
+using PermitAutoHide_t = BOOL(__stdcall*)(void* pThis);
 PermitAutoHide_t PermitAutoHide_Original;
 
-BOOL __thiscall PermitAutoHide_Hook(void* pThis) {
+BOOL __stdcall PermitAutoHide_Hook(void* pThis) {
     BOOL permit = PermitAutoHide_Original(pThis);
-    if (permit || !g_settings.hideWhenAppFlashes || TaskbarUiInUse()) {
+    if (permit || !g_settings.hideWhenAppFlashes) {
+        return permit;
+    }
+    POINT pt;
+    if (g_settings.keepForPopups && GetCursorPos(&pt) &&
+        (PointerOverTaskbar(pt) || TaskbarUiInUse(pt))) {
         return permit;
     }
     return TRUE;
@@ -341,20 +318,16 @@ static void LoadSettings() {
         g_settings.keepRange = 300;
     }
     g_settings.hideWhenAppFlashes = Wh_GetIntSetting(L"hideWhenAppFlashes");
-    g_settings.keepDelayForThumbnails =
-        Wh_GetIntSetting(L"keepDelayForThumbnails");
-    g_settings.logTimers = Wh_GetIntSetting(L"logTimers");
+    g_settings.keepForPopups = Wh_GetIntSetting(L"keepForPopups");
 }
 
 BOOL Wh_ModInit() {
     Wh_Log(L"Init");
     LoadSettings();
-    Wh_SetFunctionHook((void*)SetTimer, (void*)SetTimer_Hook,
-                       (void**)&SetTimer_Original);
-    Wh_SetFunctionHook((void*)KillTimer, (void*)KillTimer_Hook,
-                       (void**)&KillTimer_Original);
-    Wh_SetFunctionHook((void*)DispatchMessageW, (void*)DispatchMessageW_Hook,
-                       (void**)&DispatchMessageW_Original);
+    WindhawkUtils::SetFunctionHook(SetTimer, SetTimer_Hook,
+                                   &SetTimer_Original);
+    WindhawkUtils::SetFunctionHook(DispatchMessageW, DispatchMessageW_Hook,
+                                   &DispatchMessageW_Original);
     HookPermitAutoHide();
     return TRUE;
 }
